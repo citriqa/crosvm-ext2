@@ -149,6 +149,7 @@ mod test {
                 blocks_per_group,
                 size,
                 root_dir: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -203,6 +204,7 @@ mod test {
                 blocks_per_group,
                 size: mem_size,
                 root_dir: None,
+                ..Default::default()
             },
         )
         .unwrap();

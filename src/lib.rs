@@ -13,10 +13,17 @@ mod blockgroup;
 mod builder;
 mod fs;
 mod inode;
+mod layout;
 mod superblock;
 mod xattr;
 
 pub use blockgroup::BLOCK_SIZE;
 pub use builder::Builder;
+pub use builder::ReproducibleMetadata;
+pub use layout::Layout;
+pub use layout::LayoutMapping;
+pub use layout::LayoutSource;
+pub use layout::MAPPINGS_FILE;
+pub use layout::METADATA_FILE;
 pub use xattr::dump_xattrs;
 pub use xattr::set_xattr;
