@@ -644,6 +644,7 @@ fn test_multiple_bg_multi_inode_bitmap() {
             inodes_per_group,
             size: BLOCK_SIZE * blocks_per_group * num_groups,
             root_dir: Some(dir.clone()),
+            ..Default::default()
         },
     );
 
@@ -683,6 +684,7 @@ fn test_multiple_bg_multi_block_bitmap() {
             inodes_per_group,
             size: BLOCK_SIZE * blocks_per_group * num_groups,
             root_dir: Some(dir.clone()),
+            ..Default::default()
         },
     );
 
@@ -721,6 +723,7 @@ fn test_multiple_bg_big_files() {
             inodes_per_group: 1024,
             size: BLOCK_SIZE * blocks_per_group * num_groups,
             root_dir: Some(dir.clone()),
+            ..Default::default()
         },
     );
 
@@ -787,4 +790,109 @@ fn test_mkfs_xattr_impl() {
 #[test]
 fn test_mkfs_xattr() {
     call_test_with_sudo("test_mkfs_xattr_impl")
+}
+
+/// Reads `len` bytes at `offset` of `path` into `buf`.
+fn read_at(path: &Path, offset: u64, buf: &mut [u8]) {
+    use std::io::Read;
+    let mut f = File::open(path).unwrap();
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    f.read_exact(buf).unwrap();
+}
+
+#[test]
+fn test_layout_matches_build() {
+    // testdata
+    // ├── a (dir): empty, small and 20-block (indirect) files, short and long symlinks
+    // ├── b.txt
+    // └── excluded.txt (not in root_entries)
+    let td = tempdir().unwrap();
+    let dir = td.path().join("testdata");
+    create_dir(&dir).unwrap();
+    let a = dir.join("a");
+    create_dir(&a).unwrap();
+    File::create(a.join("empty")).unwrap();
+    fs::write(a.join("small"), b"hello").unwrap();
+    let big: Vec<u8> = (0..20 * BLOCK_SIZE as usize + 123).map(|i| (i % 251) as u8).collect();
+    fs::write(a.join("big"), &big).unwrap();
+    symlink("small", a.join("short-link")).unwrap();
+    symlink("x".repeat(100), a.join("long-link")).unwrap();
+    fs::write(dir.join("b.txt"), b"b").unwrap();
+    fs::write(dir.join("excluded.txt"), b"not here").unwrap();
+
+    let builder = || Builder {
+        blocks_per_group: 1024,
+        inodes_per_group: 1024,
+        size: 4 * 1024 * BLOCK_SIZE,
+        root_dir: Some(dir.clone()),
+        root_entries: Some(vec!["b.txt".into(), "a".into()]),
+        reproducible: Some(ext2::ReproducibleMetadata {
+            uid: 0,
+            gid: 0,
+            time: 1,
+            uuid: [7; 16],
+        }),
+    };
+
+    let out = td.path().join("layout");
+    create_dir(&out).unwrap();
+    let layout = builder()
+        .allocate_memory()
+        .unwrap()
+        .build_mmap_info()
+        .unwrap()
+        .write_layout(&out)
+        .unwrap();
+    let read_back = ext2::Layout::read(File::open(out.join(ext2::MAPPINGS_FILE)).unwrap()).unwrap();
+    assert_eq!(layout, read_back);
+    assert!(!layout
+        .mappings
+        .iter()
+        .any(|m| m.source == ext2::LayoutSource::File("excluded.txt".into())));
+
+    // The region assembled from the layout equals the region built and mapped directly.
+    let mut assembled = vec![0u8; layout.size as usize];
+    for m in &layout.mappings {
+        let src = match &m.source {
+            ext2::LayoutSource::Metadata => out.join(ext2::METADATA_FILE),
+            ext2::LayoutSource::File(p) => dir.join(p),
+        };
+        let start = m.mem_offset as usize;
+        read_at(
+            &src,
+            m.file_offset,
+            &mut assembled[start..start + m.length as usize],
+        );
+    }
+    let direct = builder()
+        .allocate_memory()
+        .unwrap()
+        .build_mmap_info()
+        .unwrap()
+        .do_mmap()
+        .unwrap();
+    // SAFETY: `direct` is a valid mapping of its size, only read here.
+    let direct = unsafe { std::slice::from_raw_parts(direct.as_ptr(), direct.size()) };
+    assert!(direct == assembled.as_slice(), "assembled region differs");
+
+    // A second build writes the same layout, even with the root directory's own mode changed:
+    // the root takes only its entries from it.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out2 = td.path().join("layout2");
+    create_dir(&out2).unwrap();
+    builder()
+        .allocate_memory()
+        .unwrap()
+        .build_mmap_info()
+        .unwrap()
+        .write_layout(&out2)
+        .unwrap();
+    for f in [ext2::MAPPINGS_FILE, ext2::METADATA_FILE] {
+        assert_eq!(fs::read(out.join(f)).unwrap(), fs::read(out2.join(f)).unwrap());
+    }
+
+    td.close().unwrap();
 }

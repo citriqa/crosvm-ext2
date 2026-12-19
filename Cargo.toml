@@ -15,6 +15,9 @@ zerocopy = { version = "0.8.13", features = ["derive"] }
 [[example]]
 name = "mkfs"
 
+[[example]]
+name = "mklayout"
+
 [dev-dependencies]
 argh = { workspace = true }
 tempfile = "3"

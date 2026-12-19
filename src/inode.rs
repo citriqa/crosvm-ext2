@@ -413,6 +413,17 @@ impl Inode {
         self.mtime = m.mtime() as u32;
     }
 
+    /// Sets the owner, group and all three times, keeping the mode.
+    pub fn set_owner_and_times(&mut self, uid: u32, gid: u32, time: u32) {
+        self.uid_high = (uid >> 16) as u16;
+        self.uid = uid as u16;
+        self.gid_high = (gid >> 16) as u16;
+        self.gid = gid as u16;
+        self.atime = time;
+        self.ctime = time;
+        self.mtime = time;
+    }
+
     pub fn typ(&self) -> Option<InodeType> {
         InodeType::n((self.mode >> 12) as u8)
     }

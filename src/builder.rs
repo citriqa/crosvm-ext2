@@ -4,6 +4,7 @@
 
 //! Provides structs and logic to build ext2 file system with configurations.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::bail;
@@ -31,6 +32,30 @@ pub struct Builder {
     pub size: u32,
     /// The roof directory to be copied to the file system.
     pub root_dir: Option<PathBuf>,
+    /// If set, only these entries of `root_dir` (names, not paths) are copied, instead of all of
+    /// them.
+    pub root_entries: Option<Vec<OsString>>,
+    /// If set, the file system depends only on the contents of the copied tree and these values,
+    /// not on when, where or by whom it is built: see `ReproducibleMetadata`.
+    pub reproducible: Option<ReproducibleMetadata>,
+}
+
+/// Fixed values for the parts of an ext2 file system that otherwise come from the build's
+/// environment. With them, directory entries are also added in the order of their names, not in
+/// the order the host's file system lists them, so that block and inode numbers are the same on
+/// every build; and the root directory keeps its defaults (mode 0555, no xattrs) instead of
+/// taking those of `root_dir`, whose entries are all it takes.
+#[derive(Clone, Copy, Debug)]
+pub struct ReproducibleMetadata {
+    /// Owner of every inode.
+    pub uid: u32,
+    /// Group of every inode.
+    pub gid: u32,
+    /// Access, change and modification time of every inode, and the superblock's mount and
+    /// write time, in seconds since the epoch.
+    pub time: u32,
+    /// The file system's UUID.
+    pub uuid: [u8; 16],
 }
 
 impl Default for Builder {
@@ -40,6 +65,8 @@ impl Default for Builder {
             inodes_per_group: 4096,
             size: 4096 * 4096,
             root_dir: None,
+            root_entries: None,
+            reproducible: None,
         }
     }
 }
@@ -94,9 +121,14 @@ impl MemRegion {
     pub fn build_mmap_info(mut self) -> Result<MemRegionWithMappingInfo> {
         let arena = Arena::new(BLOCK_SIZE, &mut self.mem).context("failed to allocate arena")?;
         let mut ext2 = Ext2::new(&self.cfg, &arena).context("failed to create Ext2 struct")?;
-        if let Some(dir) = self.cfg.root_dir {
-            ext2.copy_dirtree(&arena, dir)
+        if let Some(dir) = &self.cfg.root_dir {
+            ext2.copy_dirtree(&arena, dir, self.cfg.root_entries.as_deref())
                 .context("failed to copy directory tree")?;
+        } else if self.cfg.root_entries.is_some() {
+            bail!("root_entries is set without root_dir");
+        }
+        if let Some(r) = &self.cfg.reproducible {
+            ext2.set_owner_and_times(r.uid, r.gid, r.time);
         }
         ext2.copy_backup_metadata(&arena)
             .context("failed to copy metadata for backup")?;
@@ -119,6 +151,11 @@ pub struct MemRegionWithMappingInfo {
 }
 
 impl MemRegionWithMappingInfo {
+    /// The region holding the metadata; file data is not mapped yet.
+    pub(crate) fn mem(&self) -> &MemoryMapping {
+        &self.mem
+    }
+
     /// Do mmap and returns the memory region where ext2 was created.
     pub fn do_mmap(self) -> Result<MemoryMappingArena> {
         let mut mmap_arena = MemoryMappingArena::from(self.mem);
@@ -127,6 +164,7 @@ impl MemRegionWithMappingInfo {
             file,
             length,
             file_offset,
+            ..
         } in self.mapping_info
         {
             mmap_arena

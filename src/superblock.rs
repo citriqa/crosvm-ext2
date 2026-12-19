@@ -70,11 +70,15 @@ impl SuperBlock {
 
         let log_block_size = 2; // (1024 << log_block_size) = 4K bytes
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as u32;
-
-        let uuid = uuid::Uuid::new_v4().into_bytes();
+        let (now, uuid) = match &cfg.reproducible {
+            Some(r) => (r.time, r.uuid),
+            None => (
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs() as u32,
+                uuid::Uuid::new_v4().into_bytes(),
+            ),
+        };
         let inodes_count = inodes_per_group * num_groups;
         let blocks_count = blocks_per_group * num_groups;
 

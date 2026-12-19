@@ -50,6 +50,7 @@ mod linux {
             inodes_per_group: args.inodes_per_group,
             size: args.size,
             root_dir: src_dir,
+            ..Default::default()
         };
         let mem = builder.allocate_memory()?.build_mmap_info()?.do_mmap()?;
         if args.dry_run {

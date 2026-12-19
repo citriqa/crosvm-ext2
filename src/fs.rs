@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fs::DirEntry;
 use std::fs::File;
+use std::fs::FileType;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::anyhow;
 use anyhow::bail;
@@ -142,6 +143,12 @@ pub(crate) struct Ext2<'a> {
     group_metadata: Vec<GroupMetaData<'a>>,
 
     dir_entries: BTreeMap<InodeNum, Vec<DirEntryBlock<'a>>>,
+
+    /// `Builder::reproducible` is set: directory entries are added in the order of their names,
+    /// and the root directory takes nothing from the source directory but its entries.
+    reproducible: bool,
+    /// The directory being copied, to record the paths of mapped files relative to it.
+    root_dir: PathBuf,
 }
 
 impl<'a> Ext2<'a> {
@@ -158,13 +165,15 @@ impl<'a> Ext2<'a> {
             cur_inode_table: 0,
             group_metadata,
             dir_entries: BTreeMap::new(),
+            reproducible: builder.reproducible.is_some(),
+            root_dir: PathBuf::new(),
         };
 
         // Add rootdir
         let root_inode = InodeNum::new(2)?;
         let root_xattr = match &builder.root_dir {
-            Some(dir) => Some(InlineXattrs::from_path(dir)?),
-            None => None,
+            Some(dir) if builder.reproducible.is_none() => Some(InlineXattrs::from_path(dir)?),
+            _ => None,
         };
         ext2.add_reserved_dir(arena, root_inode, root_inode, OsStr::new("/"), root_xattr)?;
         let lost_found_inode = ext2.allocate_inode()?;
@@ -473,6 +482,7 @@ impl<'a> Ext2<'a> {
         arena: &'a Arena<'a>,
         block_num: usize,
         file: &File,
+        path: &Path,
         file_size: usize,
         mut file_offset: usize,
     ) -> Result<(Vec<BlockId>, usize)> {
@@ -494,6 +504,7 @@ impl<'a> Ext2<'a> {
                     length,
                     file.try_clone().context("failed to clone file")?,
                     file_offset,
+                    path,
                 )
                 .context("mmap for direct_block is already occupied")?;
             remaining -= length;
@@ -508,6 +519,7 @@ impl<'a> Ext2<'a> {
         arena: &'a Arena<'a>,
         indirect_table: BlockId,
         file: &File,
+        path: &Path,
         file_size: usize,
         file_offset: usize,
     ) -> Result<usize> {
@@ -522,7 +534,7 @@ impl<'a> Ext2<'a> {
         let block_num = length.div_ceil(BLOCK_SIZE);
 
         let (allocated_blocks, length) = self
-            .register_mmap_file(arena, block_num, file, file_size, file_offset)
+            .register_mmap_file(arena, block_num, file, path, file_size, file_offset)
             .context("failed to reserve mmap regions on indirect block")?;
 
         let slice = arena.allocate_slice(indirect_table, 0, 4 * block_num)?;
@@ -544,6 +556,9 @@ impl<'a> Ext2<'a> {
             .ok_or_else(|| anyhow!("failed to get directory name"))?;
         let file = File::open(path)?;
         let file_size = file.metadata()?.len() as usize;
+        let rel_path = path
+            .strip_prefix(&self.root_dir)
+            .with_context(|| format!("{path:?} is not below {:?}", self.root_dir))?;
         let mut block = InodeBlock::default();
 
         let mut written = 0;
@@ -555,7 +570,7 @@ impl<'a> Ext2<'a> {
                 InodeBlock::NUM_DIRECT_BLOCKS,
             );
             let (allocated_blocks, len) = self
-                .register_mmap_file(arena, block_num, &file, file_size, 0)
+                .register_mmap_file(arena, block_num, &file, rel_path, file_size, 0)
                 .context("failed to reserve mmap regions on direct block")?;
 
             block.set_direct_blocks(&allocated_blocks)?;
@@ -570,7 +585,7 @@ impl<'a> Ext2<'a> {
             used_blocks += 1;
 
             let length =
-                self.fill_indirect_block(arena, indirect_table, &file, file_size, written)?;
+                self.fill_indirect_block(arena, indirect_table, &file, rel_path, file_size, written)?;
             written += length;
             used_blocks += length.div_ceil(BLOCK_SIZE);
         }
@@ -594,7 +609,7 @@ impl<'a> Ext2<'a> {
                 used_blocks += 1;
 
                 let length = self
-                    .fill_indirect_block(arena, indirect_table, &file, file_size, written)
+                    .fill_indirect_block(arena, indirect_table, &file, rel_path, file_size, written)
                     .context("failed to indirect block for doubly-indirect table")?;
                 written += length;
                 used_blocks += length.div_ceil(BLOCK_SIZE);
@@ -635,28 +650,27 @@ impl<'a> Ext2<'a> {
         &mut self,
         arena: &'a Arena<'a>,
         parent: InodeNum,
-        entry: &DirEntry,
+        link: &Path,
     ) -> Result<()> {
-        let link = entry.path();
         let dst_path = std::fs::read_link(&link)?;
         let dst = dst_path
             .to_str()
             .context("failed to convert symlink destination to str")?;
 
         if dst.len() >= InodeBlock::max_inline_symlink_len() {
-            return self.add_long_symlink(arena, parent, &link, dst);
+            return self.add_long_symlink(arena, parent, link, dst);
         }
 
         let inode_num = self.allocate_inode()?;
         let mut block = InodeBlock::default();
         block.set_inline_symlink(dst)?;
         let group_id = self.group_num_for_inode(inode_num);
-        let xattr = InlineXattrs::from_path(&link)?;
+        let xattr = InlineXattrs::from_path(link)?;
         let inode = Inode::from_metadata(
             arena,
             &mut self.group_metadata[group_id],
             inode_num,
-            &std::fs::symlink_metadata(&link)?,
+            &std::fs::symlink_metadata(link)?,
             dst.len() as u32,
             1, //links_count,
             InodeBlocksCount::from_bytes_len(0),
@@ -713,27 +727,49 @@ impl<'a> Ext2<'a> {
         Ok(())
     }
 
-    /// Walks through `src_dir` and copies directories and files to the new file system.
+    /// Walks through `src_dir` and copies directories and files to the new file system. With
+    /// `root_entries`, only these entries of `src_dir` are copied. Unless the file system is
+    /// reproducible, the root directory also takes the mode, owner and times of `src_dir`.
     pub(crate) fn copy_dirtree<P: AsRef<Path>>(
         &mut self,
         arena: &'a Arena<'a>,
         src_dir: P,
+        root_entries: Option<&[OsString]>,
     ) -> Result<()> {
         // Update the root directory's metadata with the metadata of `src_dir`.
-        let root_inode_num = InodeNum::new(2).expect("2 is a valid inode number");
-        let group_id = self.group_num_for_inode(root_inode_num);
-        let gm = &mut self.group_metadata[group_id];
-        let inode: &mut &mut Inode = gm
-            .inode_table
-            .get_mut(&root_inode_num)
-            .expect("root dir is not stored");
-        let metadata = src_dir
-            .as_ref()
-            .metadata()
-            .with_context(|| format!("failed to get metadata of {:?}", src_dir.as_ref()))?;
-        inode.update_metadata(&metadata);
+        if !self.reproducible {
+            let root_inode_num = InodeNum::new(2).expect("2 is a valid inode number");
+            let group_id = self.group_num_for_inode(root_inode_num);
+            let gm = &mut self.group_metadata[group_id];
+            let inode: &mut &mut Inode = gm
+                .inode_table
+                .get_mut(&root_inode_num)
+                .expect("root dir is not stored");
+            let metadata = src_dir
+                .as_ref()
+                .metadata()
+                .with_context(|| format!("failed to get metadata of {:?}", src_dir.as_ref()))?;
+            inode.update_metadata(&metadata);
+        }
+        self.root_dir = src_dir.as_ref().to_path_buf();
 
-        self.copy_dirtree_rec(arena, InodeNum(2), src_dir)
+        match root_entries {
+            None => self.copy_dirtree_rec(arena, InodeNum(2), src_dir),
+            Some(names) => {
+                let mut entries = Vec::with_capacity(names.len());
+                for name in names {
+                    let path = src_dir.as_ref().join(name);
+                    if path.file_name() != Some(name.as_os_str()) {
+                        bail!("root entry {name:?} is not a plain file name");
+                    }
+                    let ftype = std::fs::symlink_metadata(&path)
+                        .with_context(|| format!("failed to get metadata of {path:?}"))?
+                        .file_type();
+                    entries.push((path, ftype));
+                }
+                self.copy_entries(arena, InodeNum(2), entries)
+            }
+        }
     }
 
     fn copy_dirtree_rec<P: AsRef<Path>>(
@@ -742,43 +778,58 @@ impl<'a> Ext2<'a> {
         parent_inode: InodeNum,
         src_dir: P,
     ) -> Result<()> {
+        let mut entries = Vec::new();
         for entry in std::fs::read_dir(&src_dir)? {
             let entry = entry?;
-            let ftype = entry.file_type()?;
+            entries.push((entry.path(), entry.file_type()?));
+        }
+        self.copy_entries(arena, parent_inode, entries)
+    }
+
+    fn copy_entries(
+        &mut self,
+        arena: &'a Arena<'a>,
+        parent_inode: InodeNum,
+        mut entries: Vec<(PathBuf, FileType)>,
+    ) -> Result<()> {
+        if self.reproducible {
+            entries.sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
+        }
+        for (path, ftype) in entries {
             if ftype.is_dir() {
                 // Since we creates `/lost+found` on the root directory, ignore the existing one.
-                if parent_inode.0 == 2 && entry.path().file_name() == Some(OsStr::new("lost+found"))
-                {
+                if parent_inode.0 == 2 && path.file_name() == Some(OsStr::new("lost+found")) {
                     info!("ext2: Ignore the existing /lost+found directory");
                     continue;
                 }
                 let inode = self.allocate_inode()?;
-                self.add_dir(arena, inode, parent_inode, &entry.path())
+                self.add_dir(arena, inode, parent_inode, &path)
                     .with_context(|| {
-                        format!(
-                            "failed to add directory {:?} as inode={:?}",
-                            entry.path(),
-                            inode
-                        )
+                        format!("failed to add directory {path:?} as inode={inode:?}")
                     })?;
-                self.copy_dirtree_rec(arena, inode, entry.path())?;
+                self.copy_dirtree_rec(arena, inode, &path)?;
             } else if ftype.is_file() {
-                self.add_file(arena, parent_inode, &entry.path())
+                self.add_file(arena, parent_inode, &path)
                     .with_context(|| {
-                        format!(
-                            "failed to add file {:?} in inode={:?}",
-                            entry.path(),
-                            parent_inode
-                        )
+                        format!("failed to add file {path:?} in inode={parent_inode:?}")
                     })?;
             } else if ftype.is_symlink() {
-                self.add_symlink(arena, parent_inode, &entry)?;
+                self.add_symlink(arena, parent_inode, &path)?;
             } else {
-                bail!("unknown file type {:?} for {:?}", ftype, entry.file_name());
+                bail!("unknown file type {:?} for {:?}", ftype, path.file_name());
             }
         }
 
         Ok(())
+    }
+
+    /// Sets the owner, group and times of every inode (`Builder::reproducible`).
+    pub(crate) fn set_owner_and_times(&mut self, uid: u32, gid: u32, time: u32) {
+        for gm in &mut self.group_metadata {
+            for inode in gm.inode_table.values_mut() {
+                inode.set_owner_and_times(uid, gid, time);
+            }
+        }
     }
 
     pub(crate) fn copy_backup_metadata(self, arena: &'a Arena<'a>) -> Result<()> {

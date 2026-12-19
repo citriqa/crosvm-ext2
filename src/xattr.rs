@@ -23,10 +23,13 @@ fn listxattr(path: &CString) -> Result<Vec<Vec<u8>>> {
     // SAFETY: Passing valid pointers and values.
     let size = unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
     if size < 0 {
-        bail!(
-            "failed to get xattr size: {}",
-            std::io::Error::last_os_error()
-        );
+        let err = std::io::Error::last_os_error();
+        // The file system does not support extended attributes (or a seccomp filter, as build
+        // sandboxes install, makes it look so): the file has none.
+        if err.raw_os_error() == Some(libc::ENOTSUP) {
+            return Ok(vec![]);
+        }
+        bail!("failed to get xattr size: {err}");
     }
 
     if size == 0 {
