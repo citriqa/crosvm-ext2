@@ -889,6 +889,13 @@ fn test_layout_matches_build() {
         .unwrap();
     let read_back = ext2::Layout::read(File::open(out.join(ext2::MAPPINGS_FILE)).unwrap()).unwrap();
     assert_eq!(layout, read_back);
+    // SAFETY: nothing changes the file while the layout exists.
+    let mapped = unsafe { ext2::Layout::map(&File::open(out.join(ext2::MAPPINGS_FILE)).unwrap()) };
+    assert_eq!(layout, mapped.unwrap());
+    let short = td.path().join("short");
+    fs::write(&short, b"cvext2l1").unwrap();
+    // SAFETY: as above.
+    assert!(unsafe { ext2::Layout::map(&File::open(&short).unwrap()) }.is_err());
     assert!(!layout.mappings.iter().any(|m| matches!(
         m.source,
         ext2::LayoutSource::File(p) if layout.path(p) == Path::new("excluded.txt")

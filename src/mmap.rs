@@ -118,3 +118,61 @@ impl Drop for MemoryMapping {
         unsafe { libc::munmap(self.addr as *mut libc::c_void, self.size) };
     }
 }
+
+/// A whole file mapped read-only, its pages in place: what a reader of it would otherwise copy
+/// into memory of its own. Unmapped when dropped.
+#[derive(Debug)]
+pub(crate) struct FileMapping {
+    addr: *const u8,
+    size: usize,
+}
+
+// SAFETY: the mapping is read-only memory owned by the value.
+unsafe impl Send for FileMapping {}
+// SAFETY: as above.
+unsafe impl Sync for FileMapping {}
+
+impl FileMapping {
+    /// Maps the `size` bytes of `fd`, which must not be empty.
+    ///
+    /// # Safety
+    ///
+    /// The file must keep its contents and size while the mapping exists: a change shows in the
+    /// mapping, and a part cut off the file raises SIGBUS when read.
+    pub(crate) unsafe fn new(fd: impl AsFd, size: usize) -> io::Result<Self> {
+        // SAFETY: a new mapping at an address the kernel chooses; the result is checked.
+        let addr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                // Populated: the reader goes through all of it at once, so one call maps every
+                // page instead of a fault for each few.
+                libc::MAP_PRIVATE | libc::MAP_POPULATE,
+                fd.as_fd().as_raw_fd(),
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FileMapping {
+            addr: addr as *const u8,
+            size,
+        })
+    }
+
+    /// The mapped bytes.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `size` bytes mapped read-only at `addr` while `self` lives, unchanged as `new`
+        // requires.
+        unsafe { std::slice::from_raw_parts(self.addr, self.size) }
+    }
+}
+
+impl Drop for FileMapping {
+    fn drop(&mut self) {
+        // SAFETY: the value owns this mapping, and nothing refers to it any more.
+        unsafe { libc::munmap(self.addr as *mut libc::c_void, self.size) };
+    }
+}

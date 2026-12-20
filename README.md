@@ -26,8 +26,9 @@ map them at every start instead of walking the directory.
 
 This is crosvm's `ext2` crate, taken out of crosvm with its history (crosvm's `ext2/` directory)
 so that VMMs other than crosvm can use it, with prebuilt layouts on top. It does not depend on
-crosvm's `base` crate (`src/mmap.rs` provides the mappings), and keeps the interface crosvm uses,
-so that crosvm could depend on it in place of its own copy.
+crosvm's `base` crate (`src/mmap.rs` provides the mappings). It keeps crosvm's layout format, so
+that either reads the layouts of the other, and the crate's structure, so that changes apply both
+ways; its interface differs where VMMs need it to (`Layout::map`).
 
 The integration tests run `e2fsck` and `debugfs` from `/usr/sbin`, and `test_mkfs_xattr` needs
 passwordless sudo. A change to crosvm's `ext2/` applies here with the leading `a/ext2/`
