@@ -830,6 +830,20 @@ fn read_at(path: &Path, offset: u64, buf: &mut [u8]) {
     f.read_exact(buf).unwrap();
 }
 
+/// The entries of a layout's `mappings` file, each with its path (format: `ext2::Layout`).
+fn raw_layout_entries(bytes: &[u8]) -> Vec<&[u8]> {
+    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let mut pos = 16;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let path_len = u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().unwrap()) as usize;
+        entries.push(&bytes[pos..pos + 28 + path_len]);
+        pos += 28 + path_len;
+    }
+    assert_eq!(pos, bytes.len());
+    entries
+}
+
 #[test]
 fn test_layout_matches_build() {
     // testdata
@@ -879,6 +893,28 @@ fn test_layout_matches_build() {
         m.source,
         ext2::LayoutSource::File(p) if layout.path(p) == Path::new("excluded.txt")
     )));
+
+    // The file holds the mappings in region order, metadata and files interleaved.
+    let bytes = fs::read(out.join(ext2::MAPPINGS_FILE)).unwrap();
+    let entries = raw_layout_entries(&bytes);
+    let offsets: Vec<u64> = entries
+        .iter()
+        .map(|e| u64::from_le_bytes(e[..8].try_into().unwrap()))
+        .collect();
+    assert!(offsets.is_sorted());
+    // A metadata mapping has an empty path.
+    let is_metadata = |e: &[u8]| e.len() == 28;
+    // A layout written with the metadata's mappings first, as before, reads the same.
+    let mut old_order = bytes[..16].to_vec();
+    for e in entries.iter().filter(|e| is_metadata(e)) {
+        old_order.extend_from_slice(e);
+    }
+    for e in entries.iter().filter(|e| !is_metadata(e)) {
+        old_order.extend_from_slice(e);
+    }
+    // Different only if metadata and files are interleaved in region order.
+    assert_ne!(old_order, bytes);
+    assert_eq!(ext2::Layout::read(&old_order[..]).unwrap(), layout);
 
     // The region assembled from the layout equals the region built and mapped directly.
     let mut assembled = vec![0u8; layout.size as usize];

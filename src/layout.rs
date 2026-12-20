@@ -21,7 +21,8 @@
 //! `mappings` format, integers little-endian: the magic `MAGIC`, the region size (u32), the
 //! number of mappings (u32), then per mapping its offset in the region (u64), its offset in the
 //! source (u64), its length (u64), the length of the path (u32) and the path's bytes; an empty
-//! path stands for `metadata`.
+//! path stands for `metadata`. Mappings are written in the order of their offsets in the region;
+//! `Layout::read` takes them in any order.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -85,7 +86,8 @@ pub struct LayoutMapping {
 pub struct Layout {
     /// Size of the memory region.
     pub size: u32,
-    /// The mappings that make up the region; the rest of it is zero.
+    /// The mappings that make up the region, in the order of their offsets in it; the rest of it
+    /// is zero.
     pub mappings: Vec<LayoutMapping>,
     /// The bytes the mappings' `LayoutPath`s refer to.
     paths: Vec<u8>,
@@ -191,6 +193,7 @@ impl Layout {
         if pos != data.len() {
             bail!("trailing data after {count} mappings");
         }
+        into_region_order(&mut mappings);
         Ok(Layout {
             size,
             mappings,
@@ -221,6 +224,15 @@ impl Layout {
     }
 }
 
+/// Puts `mappings` in the order of their offsets in the region, unless they are already: layouts
+/// are written so, and checking takes one pass where sorting tens of thousands of mappings takes
+/// about 0.4 ms of every VM start. Layouts written before carry the metadata's mappings first.
+fn into_region_order(mappings: &mut [LayoutMapping]) {
+    if !mappings.is_sorted_by_key(|m| m.mem_offset) {
+        mappings.sort_unstable_by_key(|m| m.mem_offset);
+    }
+}
+
 fn read_u32(r: &mut impl Read) -> Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).context("truncated layout")?;
@@ -228,8 +240,7 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
 }
 
 impl MemRegionWithFiles {
-    /// The layout of the region's files only (`LayoutSource::File`), in the order they were
-    /// added.
+    /// The layout of the region's files only (`LayoutSource::File`).
     pub(crate) fn file_layout(&self) -> Result<Layout> {
         let mut paths = Vec::new();
         let mut mappings = Vec::with_capacity(self.files().len());
@@ -247,6 +258,7 @@ impl MemRegionWithFiles {
                 source: LayoutSource::File(path),
             });
         }
+        into_region_order(&mut mappings);
         Ok(Layout {
             size: self
                 .mem()
@@ -311,9 +323,10 @@ impl MemRegionWithFiles {
             .into_inner()
             .context("failed to write metadata file")?;
 
-        // The files' mappings follow the metadata's, their paths the only ones in the layout.
+        // The files' paths are the only ones in the layout.
         let files = self.file_layout()?;
         mappings.extend(files.mappings);
+        into_region_order(&mut mappings);
         let layout = Layout {
             size: files.size,
             mappings,
