@@ -5,21 +5,18 @@
 //! Provides structs and logic to build ext2 file system with configurations.
 
 use std::ffi::OsString;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
-use base::MappedRegion;
-use base::MemoryMapping;
-use base::MemoryMappingArena;
-use base::MemoryMappingBuilder;
-use base::Protection;
-use base::SharedMemory;
 
 use crate::arena::Arena;
 use crate::arena::FileMappingInfo;
 use crate::fs::Ext2;
+use crate::mmap::MemoryMapping;
 use crate::BLOCK_SIZE;
 
 /// A struct to represent the configuration of an ext2 filesystem.
@@ -94,18 +91,24 @@ impl Builder {
     pub fn allocate_memory(mut self) -> Result<MemRegion> {
         self.validate()
             .context("failed to validate the ext2 config")?;
-        let mem = MemoryMappingBuilder::new(self.size as usize)
-            .build()
+        let mem = MemoryMapping::new_anonymous(self.size as usize)
             .context("failed to allocate memory for ext2")?;
         Ok(MemRegion { cfg: self, mem })
     }
 
-    /// Builds memory region on the given shared memory.
-    pub fn build_on_shm(self, shm: &SharedMemory) -> Result<MemRegion> {
-        let mem = MemoryMappingBuilder::new(shm.size() as usize)
-            .from_shared_memory(shm)
-            .build()
-            .expect("failed to build MemoryMapping from shared memory");
+    /// Builds memory region on the given shared memory (a memfd, for example), as large as it
+    /// is.
+    pub fn build_on_shm(self, shm: impl AsFd) -> Result<MemRegion> {
+        // SAFETY: `stat` is plain data, zeroed is a valid value; `fstat` fills it and is checked.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `shm` is a valid descriptor for the call.
+        if unsafe { libc::fstat(shm.as_fd().as_raw_fd(), &mut stat) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to get the size of the shared memory");
+        }
+        let size = usize::try_from(stat.st_size).context("shared memory size out of range")?;
+        let mem = MemoryMapping::from_fd(shm, size)
+            .context("failed to build MemoryMapping from shared memory")?;
         Ok(MemRegion { cfg: self, mem })
     }
 }
@@ -157,8 +160,8 @@ impl MemRegionWithMappingInfo {
     }
 
     /// Do mmap and returns the memory region where ext2 was created.
-    pub fn do_mmap(self) -> Result<MemoryMappingArena> {
-        let mut mmap_arena = MemoryMappingArena::from(self.mem);
+    pub fn do_mmap(self) -> Result<MemoryMapping> {
+        let mut mem = self.mem;
         for FileMappingInfo {
             mem_offset,
             file,
@@ -167,17 +170,15 @@ impl MemRegionWithMappingInfo {
             ..
         } in self.mapping_info
         {
-            mmap_arena
-                .add_fd_mapping(
-                    mem_offset,
-                    length,
-                    &file,
-                    file_offset as u64, /* fd_offset */
-                    Protection::read(),
-                )
-                .context("failed mmaping an fd for ext2")?;
+            mem.map_fd_read_only(
+                mem_offset,
+                length,
+                &file,
+                file_offset as u64, /* fd_offset */
+            )
+            .context("failed mmaping an fd for ext2")?;
         }
 
-        Ok(mmap_arena)
+        Ok(mem)
     }
 }

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::env::current_exe;
 use std::fs;
 use std::fs::create_dir;
 use std::fs::read_link;
@@ -21,8 +22,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-use base::test_utils::call_test_with_sudo;
-use base::MappedRegion;
 use ext2::Builder;
 use tempfile::tempdir;
 use tempfile::tempdir_in;
@@ -790,6 +789,37 @@ fn test_mkfs_xattr_impl() {
 #[test]
 fn test_mkfs_xattr() {
     call_test_with_sudo("test_mkfs_xattr_impl")
+}
+
+/// Re-invokes the test binary to run the test `name` with sudo (crosvm's
+/// `base::test_utils::call_test_with_sudo`). Fails if passwordless sudo is not available.
+fn call_test_with_sudo(name: &str) {
+    // Try a passwordless sudo first to provide a proper error message: with SUDO_ASKPASS set to
+    // "false", --askpass fails if sudo would have to ask for a password.
+    let can_sudo = Command::new("sudo")
+        .args(["--askpass", "true"])
+        .env("SUDO_ASKPASS", "false")
+        .output()
+        .unwrap();
+    if !can_sudo.status.success() {
+        panic!("This test need to be run as root or with passwordless sudo.");
+    }
+
+    let result = Command::new("sudo")
+        .args([
+            "--preserve-env",
+            current_exe().unwrap().to_str().unwrap(),
+            "--nocapture",
+            "--ignored",
+            "--exact",
+            name,
+        ])
+        .status()
+        .unwrap();
+
+    if !result.success() {
+        panic!("Test {name} failed in child process.");
+    }
 }
 
 /// Reads `len` bytes at `offset` of `path` into `buf`.

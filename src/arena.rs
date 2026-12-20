@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Defines an arena allocator backed by `base::MemoryMapping`.
+//! Defines an arena allocator backed by `MemoryMapping`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -14,12 +14,12 @@ use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
-use base::MappedRegion;
-use base::MemoryMapping;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+
+use crate::mmap::MemoryMapping;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
@@ -184,7 +184,7 @@ pub struct FileMappingInfo {
     pub path: PathBuf,
 }
 
-/// Memory arena backed by `base::MemoryMapping`.
+/// Memory arena backed by `MemoryMapping`.
 ///
 /// This struct takes a mutable referencet to the memory mapping so this arena won't arena the
 /// region.
@@ -200,7 +200,7 @@ pub struct Arena<'a> {
 }
 
 impl<'a> Arena<'a> {
-    /// Create a new arena backed by `len` bytes of `base::MemoryMapping`.
+    /// Create a new arena backed by `len` bytes of `MemoryMapping`.
     pub fn new(block_size: usize, mem: &'a mut MemoryMapping) -> Result<Self> {
         Ok(Self {
             mem,

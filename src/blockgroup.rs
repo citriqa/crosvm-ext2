@@ -129,9 +129,8 @@ impl<'a> GroupMetaData<'a> {
 
 #[cfg(test)]
 mod test {
-    use base::MemoryMappingBuilder;
-
     use super::*;
+    use crate::mmap::MemoryMapping;
     use crate::Builder;
 
     // Check if `GroupMetaData` is correctly initialized from `SuperBlock` with one block group.
@@ -140,7 +139,7 @@ mod test {
         let blocks_per_group = 1024;
         let num_groups = 1;
         let size = BLOCK_SIZE as u32 * blocks_per_group * num_groups;
-        let mut mem = MemoryMappingBuilder::new(size as usize).build().unwrap();
+        let mut mem = MemoryMapping::new_anonymous(size as usize).unwrap();
         let arena = Arena::new(BLOCK_SIZE, &mut mem).unwrap();
         let sb = SuperBlock::new(
             &arena,
@@ -193,9 +192,7 @@ mod test {
         let blocks_per_group = 1024u32;
         let num_groups = 10u32;
         let mem_size = BLOCK_SIZE as u32 * blocks_per_group * num_groups;
-        let mut mem = MemoryMappingBuilder::new(mem_size as usize)
-            .build()
-            .unwrap();
+        let mut mem = MemoryMapping::new_anonymous(mem_size as usize).unwrap();
         let arena = Arena::new(BLOCK_SIZE, &mut mem).unwrap();
         let sb = SuperBlock::new(
             &arena,
