@@ -80,9 +80,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Reads the `mappings` file of a layout.
-    pub fn read(r: impl Read) -> Result<Self> {
-        let mut r = BufReader::new(r);
+    /// Reads the header of the `mappings` file of a layout: the region size and the number of
+    /// mappings, without the mappings.
+    pub fn read_header(mut r: impl Read) -> Result<(u32, u32)> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).context("failed to read magic")?;
         if &magic != MAGIC {
@@ -90,6 +90,13 @@ impl Layout {
         }
         let size = read_u32(&mut r)?;
         let count = read_u32(&mut r)?;
+        Ok((size, count))
+    }
+
+    /// Reads the `mappings` file of a layout.
+    pub fn read(r: impl Read) -> Result<Self> {
+        let mut r = BufReader::new(r);
+        let (size, count) = Self::read_header(&mut r)?;
         let mut mappings = Vec::with_capacity(count as usize);
         for i in 0..count {
             let mem_offset = read_u64(&mut r)?;
