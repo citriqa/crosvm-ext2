@@ -845,17 +845,17 @@ fn test_layout_matches_build() {
         .unwrap();
     let read_back = ext2::Layout::read(File::open(out.join(ext2::MAPPINGS_FILE)).unwrap()).unwrap();
     assert_eq!(layout, read_back);
-    assert!(!layout
-        .mappings
-        .iter()
-        .any(|m| m.source == ext2::LayoutSource::File("excluded.txt".into())));
+    assert!(!layout.mappings.iter().any(|m| matches!(
+        m.source,
+        ext2::LayoutSource::File(p) if layout.path(p) == Path::new("excluded.txt")
+    )));
 
     // The region assembled from the layout equals the region built and mapped directly.
     let mut assembled = vec![0u8; layout.size as usize];
     for m in &layout.mappings {
-        let src = match &m.source {
+        let src = match m.source {
             ext2::LayoutSource::Metadata => out.join(ext2::METADATA_FILE),
-            ext2::LayoutSource::File(p) => dir.join(p),
+            ext2::LayoutSource::File(p) => dir.join(layout.path(p)),
         };
         let start = m.mem_offset as usize;
         read_at(

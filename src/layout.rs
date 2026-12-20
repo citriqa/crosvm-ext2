@@ -25,14 +25,11 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Component;
 use std::path::Path;
-use std::path::PathBuf;
 
 use anyhow::bail;
 use anyhow::Context;
@@ -47,18 +44,32 @@ pub const METADATA_FILE: &str = "metadata";
 /// File name of the mapping list in a layout directory.
 pub const MAPPINGS_FILE: &str = "mappings";
 const MAGIC: &[u8; 8] = b"cvext2l1";
+/// Length of the `mappings` header: the magic, the region size and the number of mappings.
+const HEADER_LEN: usize = 16;
+/// Length of a mapping's fixed fields: its offsets, its length and the length of its path.
+const ENTRY_LEN: usize = 28;
 
 /// What a mapping maps into the region.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutSource {
     /// A range of the layout's `metadata` file.
     Metadata,
-    /// A range of a file, by its path relative to the file system's root directory.
-    File(PathBuf),
+    /// A range of a file, by its path relative to the file system's root directory
+    /// (`Layout::path`).
+    File(LayoutPath),
+}
+
+/// The path of a file a layout maps: a range of the layout's path bytes, which hold all its paths
+/// in one buffer rather than one allocation each (a closure has tens of thousands of files, and
+/// the layout is read at every VM start).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutPath {
+    start: u32,
+    len: u32,
 }
 
 /// One range of the region.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutMapping {
     /// Offset in the region.
     pub mem_offset: u64,
@@ -71,15 +82,48 @@ pub struct LayoutMapping {
 }
 
 /// The parsed `mappings` file of a layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Layout {
     /// Size of the memory region.
     pub size: u32,
     /// The mappings that make up the region; the rest of it is zero.
     pub mappings: Vec<LayoutMapping>,
+    /// The bytes the mappings' `LayoutPath`s refer to.
+    paths: Vec<u8>,
 }
 
+/// Layouts are equal if they map the same ranges from the same sources, wherever their paths are
+/// kept.
+impl PartialEq for Layout {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.mappings.len() == other.mappings.len()
+            && self.mappings.iter().zip(&other.mappings).all(|(a, b)| {
+                a.mem_offset == b.mem_offset
+                    && a.file_offset == b.file_offset
+                    && a.length == b.length
+                    && match (a.source, b.source) {
+                        (LayoutSource::Metadata, LayoutSource::Metadata) => true,
+                        (LayoutSource::File(pa), LayoutSource::File(pb)) => {
+                            self.path(pa) == other.path(pb)
+                        }
+                        _ => false,
+                    }
+            })
+    }
+}
+
+impl Eq for Layout {}
+
 impl Layout {
+    /// The path, relative to the file system's root directory, of a file the layout maps.
+    pub fn path(&self, path: LayoutPath) -> &Path {
+        let start = path.start as usize;
+        Path::new(OsStr::from_bytes(
+            &self.paths[start..start + path.len as usize],
+        ))
+    }
+
     /// Reads the header of the `mappings` file of a layout: the region size and the number of
     /// mappings, without the mappings.
     pub fn read_header(mut r: impl Read) -> Result<(u32, u32)> {
@@ -93,29 +137,45 @@ impl Layout {
         Ok((size, count))
     }
 
-    /// Reads the `mappings` file of a layout.
-    pub fn read(r: impl Read) -> Result<Self> {
-        let mut r = BufReader::new(r);
-        let (size, count) = Self::read_header(&mut r)?;
+    /// Reads the `mappings` file of a layout. Its paths stay in the bytes read, which the
+    /// mappings refer to.
+    pub fn read(mut r: impl Read) -> Result<Self> {
+        let mut data = Vec::new();
+        r.read_to_end(&mut data).context("failed to read")?;
+        let (size, count) = Self::read_header(&data[..])?;
+        // The file is at most 4 GiB, so that `LayoutPath` can refer to it with u32 offsets.
+        u32::try_from(data.len()).context("layout larger than 4 GiB")?;
         let mut mappings = Vec::with_capacity(count as usize);
+        let mut pos = HEADER_LEN;
         for i in 0..count {
-            let mem_offset = read_u64(&mut r)?;
-            let file_offset = read_u64(&mut r)?;
-            let length = read_u64(&mut r)?;
-            let path_len = read_u32(&mut r)? as usize;
-            let mut path = vec![0u8; path_len];
-            r.read_exact(&mut path)
-                .with_context(|| format!("failed to read the path of mapping {i}"))?;
+            let entry = data.get(pos..pos + ENTRY_LEN).context("truncated layout")?;
+            let field = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+            let (mem_offset, file_offset, length) = (field(0), field(8), field(16));
+            let path_len = u32::from_le_bytes(entry[24..28].try_into().unwrap());
+            pos += ENTRY_LEN;
+            let path = data
+                .get(pos..pos + path_len as usize)
+                .context("truncated layout")?;
             let source = if path.is_empty() {
                 LayoutSource::Metadata
             } else {
-                let path = PathBuf::from(OsStr::from_bytes(&path));
-                // Paths are resolved below the root directory: nothing may lead out of it.
-                if !path.components().all(|c| matches!(c, Component::Normal(_))) {
-                    bail!("mapping {i}: path {path:?} is not a plain relative path");
+                // Paths are resolved below the root directory: nothing may lead out of it, so
+                // only non-empty components other than "." and ".." are allowed.
+                if !path
+                    .split(|b| *b == b'/')
+                    .all(|c| !c.is_empty() && c != b"." && c != b"..")
+                {
+                    bail!(
+                        "mapping {i}: path {:?} is not a plain relative path",
+                        OsStr::from_bytes(path)
+                    );
                 }
-                LayoutSource::File(path)
+                LayoutSource::File(LayoutPath {
+                    start: pos as u32,
+                    len: path_len,
+                })
             };
+            pos += path_len as usize;
             if mem_offset
                 .checked_add(length)
                 .is_none_or(|end| end > size as u64)
@@ -129,11 +189,14 @@ impl Layout {
                 source,
             });
         }
-        let mut rest = [0u8; 1];
-        if r.read(&mut rest)? != 0 {
+        if pos != data.len() {
             bail!("trailing data after {count} mappings");
         }
-        Ok(Layout { size, mappings })
+        Ok(Layout {
+            size,
+            mappings,
+            paths: data,
+        })
     }
 
     fn write(&self, w: impl Write) -> Result<()> {
@@ -146,9 +209,9 @@ impl Layout {
             w.write_all(&m.mem_offset.to_le_bytes())?;
             w.write_all(&m.file_offset.to_le_bytes())?;
             w.write_all(&m.length.to_le_bytes())?;
-            let path: &[u8] = match &m.source {
+            let path: &[u8] = match m.source {
                 LayoutSource::Metadata => &[],
-                LayoutSource::File(p) => p.as_os_str().as_bytes(),
+                LayoutSource::File(p) => self.path(p).as_os_str().as_bytes(),
             };
             let path_len: u32 = path.len().try_into().context("path too long")?;
             w.write_all(&path_len.to_le_bytes())?;
@@ -163,12 +226,6 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).context("truncated layout")?;
     Ok(u32::from_le_bytes(b))
-}
-
-fn read_u64(r: &mut impl Read) -> Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).context("truncated layout")?;
-    Ok(u64::from_le_bytes(b))
 }
 
 impl MemRegionWithMappingInfo {
@@ -225,18 +282,26 @@ impl MemRegionWithMappingInfo {
             .into_inner()
             .context("failed to write metadata file")?;
 
+        let mut paths = Vec::new();
         for m in &self.mapping_info {
+            let bytes = m.path.as_os_str().as_bytes();
+            let path = LayoutPath {
+                start: paths.len().try_into().context("paths longer than 4 GiB")?,
+                len: bytes.len().try_into().context("path too long")?,
+            };
+            paths.extend_from_slice(bytes);
             mappings.push(LayoutMapping {
                 mem_offset: m.mem_offset as u64,
                 file_offset: m.file_offset as u64,
                 length: m.length as u64,
-                source: LayoutSource::File(m.path.clone()),
+                source: LayoutSource::File(path),
             });
         }
 
         let layout = Layout {
             size: size.try_into().context("region larger than 4 GiB")?,
             mappings,
+            paths,
         };
         layout
             .write(File::create(dir.join(MAPPINGS_FILE)).context("failed to create mappings file")?)
