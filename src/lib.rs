@@ -22,6 +22,7 @@ pub use builder::Builder;
 pub use builder::ReproducibleMetadata;
 pub use layout::Layout;
 pub use layout::LayoutMapping;
+pub use layout::LayoutPath;
 pub use layout::LayoutSource;
 pub use layout::MAPPINGS_FILE;
 pub use layout::METADATA_FILE;
