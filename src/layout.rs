@@ -34,7 +34,6 @@ use std::path::Path;
 use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
-use base::MappedRegion;
 
 use crate::builder::MemRegionWithMappingInfo;
 use crate::BLOCK_SIZE;

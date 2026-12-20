@@ -11,7 +11,6 @@ mod linux {
     use std::path::PathBuf;
 
     use argh::FromArgs;
-    use base::MappedRegion;
 
     #[derive(FromArgs)]
     /// Create ext2 filesystem.

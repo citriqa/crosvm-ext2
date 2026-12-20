@@ -14,6 +14,7 @@ mod builder;
 mod fs;
 mod inode;
 mod layout;
+mod mmap;
 mod superblock;
 mod xattr;
 
@@ -26,5 +27,6 @@ pub use layout::LayoutPath;
 pub use layout::LayoutSource;
 pub use layout::MAPPINGS_FILE;
 pub use layout::METADATA_FILE;
+pub use mmap::MemoryMapping;
 pub use xattr::dump_xattrs;
 pub use xattr::set_xattr;
