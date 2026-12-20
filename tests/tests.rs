@@ -869,7 +869,7 @@ fn test_layout_matches_build() {
     let layout = builder()
         .allocate_memory()
         .unwrap()
-        .build_mmap_info()
+        .build()
         .unwrap()
         .write_layout(&out)
         .unwrap();
@@ -905,6 +905,31 @@ fn test_layout_matches_build() {
     let direct = unsafe { std::slice::from_raw_parts(direct.as_ptr(), direct.size()) };
     assert!(direct == assembled.as_slice(), "assembled region differs");
 
+    // So does the region assembled from a build's metadata and the layout of its files.
+    let (metadata, files) = builder()
+        .allocate_memory()
+        .unwrap()
+        .build()
+        .unwrap()
+        .into_file_layout()
+        .unwrap();
+    assert_eq!(files.size as usize, metadata.size());
+    // SAFETY: `metadata` is a valid mapping of its size, only read here.
+    let mut from_files =
+        unsafe { std::slice::from_raw_parts(metadata.as_ptr(), metadata.size()) }.to_vec();
+    for m in &files.mappings {
+        let ext2::LayoutSource::File(p) = m.source else {
+            panic!("metadata mapping in the layout of the files");
+        };
+        let start = m.mem_offset as usize;
+        read_at(
+            &dir.join(files.path(p)),
+            m.file_offset,
+            &mut from_files[start..start + m.length as usize],
+        );
+    }
+    assert!(direct == from_files.as_slice(), "region from the files' layout differs");
+
     // A second build writes the same layout, even with the root directory's own mode changed:
     // the root takes only its entries from it.
     {
@@ -916,7 +941,7 @@ fn test_layout_matches_build() {
     builder()
         .allocate_memory()
         .unwrap()
-        .build_mmap_info()
+        .build()
         .unwrap()
         .write_layout(&out2)
         .unwrap();

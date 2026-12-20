@@ -35,7 +35,7 @@ use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
 
-use crate::builder::MemRegionWithMappingInfo;
+use crate::builder::MemRegionWithFiles;
 use crate::BLOCK_SIZE;
 
 /// File name of the metadata blocks in a layout directory.
@@ -227,7 +227,37 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-impl MemRegionWithMappingInfo {
+impl MemRegionWithFiles {
+    /// The layout of the region's files only (`LayoutSource::File`), in the order they were
+    /// added.
+    pub(crate) fn file_layout(&self) -> Result<Layout> {
+        let mut paths = Vec::new();
+        let mut mappings = Vec::with_capacity(self.files().len());
+        for m in self.files() {
+            let bytes = m.path.as_os_str().as_bytes();
+            let path = LayoutPath {
+                start: paths.len().try_into().context("paths longer than 4 GiB")?,
+                len: bytes.len().try_into().context("path too long")?,
+            };
+            paths.extend_from_slice(bytes);
+            mappings.push(LayoutMapping {
+                mem_offset: m.mem_offset as u64,
+                file_offset: m.file_offset as u64,
+                length: m.length as u64,
+                source: LayoutSource::File(path),
+            });
+        }
+        Ok(Layout {
+            size: self
+                .mem()
+                .size()
+                .try_into()
+                .context("region larger than 4 GiB")?,
+            mappings,
+            paths,
+        })
+    }
+
     /// Writes the region as a layout into the directory `dir`, which must exist. The region must
     /// have been built with `Builder::root_dir`, as the mappings name files relative to it.
     pub fn write_layout(&self, dir: &Path) -> Result<Layout> {
@@ -247,7 +277,7 @@ impl MemRegionWithMappingInfo {
         // Blocks reserved for file data are skipped unread: reading them would allocate memory
         // for the whole region.
         let mut file_blocks: Vec<(usize, usize)> = self
-            .mapping_info
+            .files()
             .iter()
             .map(|m| (m.mem_offset / BLOCK_SIZE, (m.mem_offset + m.length).div_ceil(BLOCK_SIZE)))
             .collect();
@@ -281,26 +311,13 @@ impl MemRegionWithMappingInfo {
             .into_inner()
             .context("failed to write metadata file")?;
 
-        let mut paths = Vec::new();
-        for m in &self.mapping_info {
-            let bytes = m.path.as_os_str().as_bytes();
-            let path = LayoutPath {
-                start: paths.len().try_into().context("paths longer than 4 GiB")?,
-                len: bytes.len().try_into().context("path too long")?,
-            };
-            paths.extend_from_slice(bytes);
-            mappings.push(LayoutMapping {
-                mem_offset: m.mem_offset as u64,
-                file_offset: m.file_offset as u64,
-                length: m.length as u64,
-                source: LayoutSource::File(path),
-            });
-        }
-
+        // The files' mappings follow the metadata's, their paths the only ones in the layout.
+        let files = self.file_layout()?;
+        mappings.extend(files.mappings);
         let layout = Layout {
-            size: size.try_into().context("region larger than 4 GiB")?,
+            size: files.size,
             mappings,
-            paths,
+            paths: files.paths,
         };
         layout
             .write(File::create(dir.join(MAPPINGS_FILE)).context("failed to create mappings file")?)

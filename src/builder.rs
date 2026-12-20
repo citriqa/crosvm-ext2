@@ -5,8 +5,10 @@
 //! Provides structs and logic to build ext2 file system with configurations.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::bail;
@@ -15,7 +17,9 @@ use anyhow::Result;
 
 use crate::arena::Arena;
 use crate::arena::FileMappingInfo;
+use crate::arena::FileRange;
 use crate::fs::Ext2;
+use crate::layout::Layout;
 use crate::mmap::MemoryMapping;
 use crate::BLOCK_SIZE;
 
@@ -120,8 +124,15 @@ pub struct MemRegion {
 }
 
 impl MemRegion {
-    /// Constructs an ext2 metadata by traversing `src_dir`.
-    pub fn build_mmap_info(mut self) -> Result<MemRegionWithMappingInfo> {
+    /// Constructs an ext2 metadata by traversing `src_dir`, and opens the files to map into the
+    /// region. The descriptors are held until the files are mapped: one per mapping.
+    pub fn build_mmap_info(self) -> Result<MemRegionWithMappingInfo> {
+        self.build()?.open_files()
+    }
+
+    /// Constructs an ext2 metadata by traversing `src_dir`, and lists the files to map into the
+    /// region by their paths, without opening them.
+    pub fn build(mut self) -> Result<MemRegionWithFiles> {
         let arena = Arena::new(BLOCK_SIZE, &mut self.mem).context("failed to allocate arena")?;
         let mut ext2 = Ext2::new(&self.cfg, &arena).context("failed to create Ext2 struct")?;
         if let Some(dir) = &self.cfg.root_dir {
@@ -135,11 +146,78 @@ impl MemRegion {
         }
         ext2.copy_backup_metadata(&arena)
             .context("failed to copy metadata for backup")?;
-        let mapping_info = arena.into_mapping_info();
+        let files = arena.into_file_ranges();
 
         self.mem
             .msync()
             .context("failed to msyn of ext2's memory region")?;
+        Ok(MemRegionWithFiles {
+            mem: self.mem,
+            root_dir: self.cfg.root_dir,
+            files,
+        })
+    }
+}
+
+/// A memory region where ext2 metadata were written, with the files to be mapped into it, named
+/// by their paths relative to the root directory.
+pub struct MemRegionWithFiles {
+    mem: MemoryMapping,
+    root_dir: Option<PathBuf>,
+    files: Vec<FileRange>,
+}
+
+impl MemRegionWithFiles {
+    /// The region holding the metadata; file data is not mapped yet.
+    pub(crate) fn mem(&self) -> &MemoryMapping {
+        &self.mem
+    }
+
+    /// The files to map into the region, in the order they were added.
+    pub(crate) fn files(&self) -> &[FileRange] {
+        &self.files
+    }
+
+    /// Splits the region into the memory holding its metadata and the layout of its files: the
+    /// layout's mappings are the files' only (`LayoutSource::File`), as the metadata is in the
+    /// returned memory already.
+    pub fn into_file_layout(self) -> Result<(MemoryMapping, Layout)> {
+        let layout = self.file_layout()?;
+        Ok((self.mem, layout))
+    }
+
+    /// Opens the files to map into the region. A file with several mappings is opened once, and
+    /// its descriptor duplicated for each of them.
+    pub fn open_files(self) -> Result<MemRegionWithMappingInfo> {
+        let mut mapping_info = Vec::with_capacity(self.files.len());
+        let mut last: Option<(&Path, File)> = None;
+        for f in &self.files {
+            let file = match &last {
+                Some((path, file)) if *path == f.path => file
+                    .try_clone()
+                    .with_context(|| format!("failed to clone {:?}", f.path))?,
+                _ => {
+                    let root = self
+                        .root_dir
+                        .as_deref()
+                        .context("file mappings without root_dir")?;
+                    let file = File::open(root.join(&f.path))
+                        .with_context(|| format!("failed to open {:?}", f.path))?;
+                    let clone = file
+                        .try_clone()
+                        .with_context(|| format!("failed to clone {:?}", f.path))?;
+                    last = Some((&f.path, clone));
+                    file
+                }
+            };
+            mapping_info.push(FileMappingInfo {
+                mem_offset: f.mem_offset,
+                file,
+                length: f.length,
+                file_offset: f.file_offset,
+                path: f.path.clone(),
+            });
+        }
         Ok(MemRegionWithMappingInfo {
             mem: self.mem,
             mapping_info,
@@ -154,11 +232,6 @@ pub struct MemRegionWithMappingInfo {
 }
 
 impl MemRegionWithMappingInfo {
-    /// The region holding the metadata; file data is not mapped yet.
-    pub(crate) fn mem(&self) -> &MemoryMapping {
-        &self.mem
-    }
-
     /// Do mmap and returns the memory region where ext2 was created.
     pub fn do_mmap(self) -> Result<MemoryMapping> {
         let mut mem = self.mem;

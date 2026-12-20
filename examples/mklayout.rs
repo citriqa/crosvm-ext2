@@ -106,7 +106,7 @@ mod linux {
                 uuid,
             }),
         };
-        let region = builder.allocate_memory()?.build_mmap_info()?;
+        let region = builder.allocate_memory()?.build()?;
         std::fs::create_dir(&args.output)
             .with_context(|| format!("failed to create {:?}", args.output))?;
         let layout = region.write_layout(&args.output)?;
