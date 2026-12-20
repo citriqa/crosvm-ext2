@@ -184,6 +184,19 @@ pub struct FileMappingInfo {
     pub path: PathBuf,
 }
 
+/// A range of a host file to be mapped into the region, named by its path: the files are opened
+/// only when they are mapped, so that a build holds no descriptor for them.
+pub(crate) struct FileRange {
+    /// Offset in the memory that the range is mapped to.
+    pub mem_offset: usize,
+    /// The length of the range.
+    pub length: usize,
+    /// Offset in the file to start the mapping.
+    pub file_offset: usize,
+    /// Path of the file, relative to the root directory of the file system.
+    pub path: PathBuf,
+}
+
 /// Memory arena backed by `MemoryMapping`.
 ///
 /// This struct takes a mutable referencet to the memory mapping so this arena won't arena the
@@ -196,7 +209,7 @@ pub struct Arena<'a> {
     /// independent from the mutability of the memory mapping.
     regions: RefCell<RegionManager>,
 
-    mappings: RefCell<Vec<FileMappingInfo>>,
+    mappings: RefCell<Vec<FileRange>>,
 }
 
 impl<'a> Arena<'a> {
@@ -228,20 +241,18 @@ impl<'a> Arena<'a> {
 
     /// Reserves a region for mmap and stores the mmap information.
     /// Note that `Arena` will not call  mmap(). Instead, the owner of `Arena` instance must call
-    /// `into_mapping_info()` to retrieve the mapping information and call mmap later instead.
+    /// `into_file_ranges()` to retrieve the mapping information and call mmap later instead.
     pub fn reserve_for_mmap(
         &self,
         mem_offset: usize,
         length: usize,
-        file: File,
         file_offset: usize,
         path: &Path,
     ) -> Result<()> {
         self.reserve(mem_offset, length)?;
-        self.mappings.borrow_mut().push(FileMappingInfo {
+        self.mappings.borrow_mut().push(FileRange {
             mem_offset,
             length,
-            file: file.try_clone()?,
             file_offset,
             path: path.to_path_buf(),
         });
@@ -291,7 +302,7 @@ impl<'a> Arena<'a> {
     }
 
     /// Consumes `Arena` and retrieve mmap information.
-    pub fn into_mapping_info(self) -> Vec<FileMappingInfo> {
+    pub fn into_file_ranges(self) -> Vec<FileRange> {
         self.mappings.take()
     }
 }

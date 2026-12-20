@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fs::File;
 use std::fs::FileType;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -482,7 +481,6 @@ impl<'a> Ext2<'a> {
         &mut self,
         arena: &'a Arena<'a>,
         block_num: usize,
-        file: &File,
         path: &Path,
         file_size: usize,
         mut file_offset: usize,
@@ -500,13 +498,7 @@ impl<'a> Ext2<'a> {
             let mem_offset = u32::from(start_block) as usize * BLOCK_SIZE;
             // Reserve the region in arena to prevent from overwriting metadata.
             arena
-                .reserve_for_mmap(
-                    mem_offset,
-                    length,
-                    file.try_clone().context("failed to clone file")?,
-                    file_offset,
-                    path,
-                )
+                .reserve_for_mmap(mem_offset, length, file_offset, path)
                 .context("mmap for direct_block is already occupied")?;
             remaining -= length;
             written += length;
@@ -519,7 +511,6 @@ impl<'a> Ext2<'a> {
         &mut self,
         arena: &'a Arena<'a>,
         indirect_table: BlockId,
-        file: &File,
         path: &Path,
         file_size: usize,
         file_offset: usize,
@@ -535,7 +526,7 @@ impl<'a> Ext2<'a> {
         let block_num = length.div_ceil(BLOCK_SIZE);
 
         let (allocated_blocks, length) = self
-            .register_mmap_file(arena, block_num, file, path, file_size, file_offset)
+            .register_mmap_file(arena, block_num, path, file_size, file_offset)
             .context("failed to reserve mmap regions on indirect block")?;
 
         let slice = arena.allocate_slice(indirect_table, 0, 4 * block_num)?;
@@ -555,8 +546,9 @@ impl<'a> Ext2<'a> {
         let name = path
             .file_name()
             .ok_or_else(|| anyhow!("failed to get directory name"))?;
-        let file = File::open(path)?;
-        let file_size = file.metadata()?.len() as usize;
+        // The file is opened only when it is mapped (`FileRange`).
+        let metadata = std::fs::metadata(path)?;
+        let file_size = metadata.len() as usize;
         let rel_path = path
             .strip_prefix(&self.root_dir)
             .with_context(|| format!("{path:?} is not below {:?}", self.root_dir))?;
@@ -571,7 +563,7 @@ impl<'a> Ext2<'a> {
                 InodeBlock::NUM_DIRECT_BLOCKS,
             );
             let (allocated_blocks, len) = self
-                .register_mmap_file(arena, block_num, &file, rel_path, file_size, 0)
+                .register_mmap_file(arena, block_num, rel_path, file_size, 0)
                 .context("failed to reserve mmap regions on direct block")?;
 
             block.set_direct_blocks(&allocated_blocks)?;
@@ -586,7 +578,7 @@ impl<'a> Ext2<'a> {
             used_blocks += 1;
 
             let length =
-                self.fill_indirect_block(arena, indirect_table, &file, rel_path, file_size, written)?;
+                self.fill_indirect_block(arena, indirect_table, rel_path, file_size, written)?;
             written += length;
             used_blocks += length.div_ceil(BLOCK_SIZE);
         }
@@ -610,7 +602,7 @@ impl<'a> Ext2<'a> {
                 used_blocks += 1;
 
                 let length = self
-                    .fill_indirect_block(arena, indirect_table, &file, rel_path, file_size, written)
+                    .fill_indirect_block(arena, indirect_table, rel_path, file_size, written)
                     .context("failed to indirect block for doubly-indirect table")?;
                 written += length;
                 used_blocks += length.div_ceil(BLOCK_SIZE);
@@ -633,7 +625,7 @@ impl<'a> Ext2<'a> {
             arena,
             &mut self.group_metadata[group_id],
             inode_num,
-            &std::fs::metadata(path)?,
+            &metadata,
             size,
             1,
             blocks,
