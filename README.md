@@ -28,7 +28,7 @@ This is crosvm's `ext2` crate, taken out of crosvm with its history (crosvm's `e
 so that VMMs other than crosvm can use it, with prebuilt layouts on top, which crosvm does not
 have. It does not depend on crosvm's `base` crate (`src/mmap.rs` provides the mappings). It keeps
 the crate's structure, so that changes apply both ways; its interface differs where VMMs need it
-to.
+to (`Layout::map`).
 
 The integration tests run `e2fsck` and `debugfs` from `/usr/sbin`, and `test_mkfs_xattr` needs
 passwordless sudo. A change to crosvm's `ext2/` applies here with the leading `a/ext2/`
