@@ -12,7 +12,7 @@
 //!   another;
 //! - `mappings`: the region's size and the list of mappings that make up the region (everything
 //!   else is zero). Each maps a range of `metadata` or of a file, named by its path relative to
-//!   the file system's root directory.
+//!   the file system's root directory, which `Layout::open` opens without leaving it.
 //!
 //! Both are mapped read-only, so their pages are shared by every VM using the layout. The layout
 //! is only valid while the files below the root directory keep the contents and sizes they had
@@ -24,12 +24,18 @@
 //! path stands for `metadata`. Mappings are written in the order of their offsets in the region;
 //! `Layout::read` takes them in any order.
 
+use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
 use std::ops::Deref;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -139,12 +145,43 @@ impl PartialEq for Layout {
 impl Eq for Layout {}
 
 impl Layout {
-    /// The path, relative to the file system's root directory, of a file the layout maps.
+    /// The path, relative to the file system's root directory, of a file the layout maps. It is
+    /// as the layout's file has it, which may lead anywhere: open it with `Layout::open`.
     pub fn path(&self, path: LayoutPath) -> &Path {
         let start = path.start as usize;
         Path::new(OsStr::from_bytes(
             &self.paths[start..start + path.len as usize],
         ))
+    }
+
+    /// Opens a file the layout maps, read-only, below the root directory `root`: resolving its
+    /// path leads neither out of `root` nor through a symlink, or fails (with `EXDEV` or
+    /// `ELOOP`). The paths `write_layout` writes always pass: regular files reached through
+    /// directories only. The kernel checks this as the file is opened, so a layout need not be
+    /// checked before the first of its files is.
+    pub fn open(&self, root: impl AsFd, path: LayoutPath) -> io::Result<File> {
+        let path = CString::new(self.path(path).as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: zeroed, `open_how` is valid; its fields are set below.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: openat2 reads the path and `how`, both valid for the call; the result is
+        // checked.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_fd().as_raw_fd(),
+                path.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor, which nothing else owns. A descriptor fits in an int.
+        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
     }
 
     /// Reads the header of the `mappings` file of a layout: the region size and the number of
@@ -206,20 +243,10 @@ impl Layout {
             let path = data
                 .get(pos..pos + path_len as usize)
                 .context("truncated layout")?;
+            // A path is not checked here: `Layout::open` keeps it below the root directory.
             let source = if path.is_empty() {
                 LayoutSource::Metadata
             } else {
-                // Paths are resolved below the root directory: nothing may lead out of it, so
-                // only non-empty components other than "." and ".." are allowed.
-                if !path
-                    .split(|b| *b == b'/')
-                    .all(|c| !c.is_empty() && c != b"." && c != b"..")
-                {
-                    bail!(
-                        "mapping {i}: path {:?} is not a plain relative path",
-                        OsStr::from_bytes(path)
-                    );
-                }
                 LayoutSource::File(LayoutPath {
                     start: pos as u32,
                     len: path_len,

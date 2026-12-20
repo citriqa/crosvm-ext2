@@ -845,6 +845,64 @@ fn raw_layout_entries(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 #[test]
+fn test_layout_open() {
+    // root
+    // ├── a (dir)
+    // │   └── b
+    // └── l -> a
+    let td = tempdir().unwrap();
+    let root = td.path().join("root");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a/b"), b"b").unwrap();
+    symlink("a", root.join("l")).unwrap();
+    fs::write(td.path().join("outside"), b"outside").unwrap();
+
+    // A layout of one mapping per path, which reading does not check.
+    let paths = [
+        "a/b",
+        "a/../a/b",
+        "../outside",
+        "a/../../outside",
+        "l/b",
+        "/etc/hostname",
+    ];
+    let mut bytes = b"cvext2l1".to_vec();
+    bytes.extend_from_slice(&(BLOCK_SIZE * paths.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+    for (i, path) in paths.iter().enumerate() {
+        for field in [i as u64 * BLOCK_SIZE as u64, 0, 1] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+    }
+    let layout = ext2::Layout::read(&bytes[..]).unwrap();
+
+    let root_dir = File::open(&root).unwrap();
+    let open = |i: usize| {
+        let ext2::LayoutSource::File(p) = layout.mappings[i].source else {
+            panic!("metadata mapping");
+        };
+        assert_eq!(layout.path(p), Path::new(paths[i]));
+        layout.open(&root_dir, p)
+    };
+    let errno = |i: usize| open(i).unwrap_err().raw_os_error().unwrap();
+    let content = |i: usize| {
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut open(i).unwrap(), &mut content).unwrap();
+        content
+    };
+    // Below the root, even through "..".
+    assert_eq!(content(0), "b");
+    assert_eq!(content(1), "b");
+    // Out of the root, or through a symlink.
+    assert_eq!(errno(2), libc::EXDEV);
+    assert_eq!(errno(3), libc::EXDEV);
+    assert_eq!(errno(4), libc::ELOOP);
+    assert_eq!(errno(5), libc::EXDEV);
+}
+
+#[test]
 fn test_layout_matches_build() {
     // testdata
     // ├── a (dir): empty, small and 20-block (indirect) files, short and long symlinks
